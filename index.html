@@ -1539,13 +1539,19 @@ function drawCategoriaComparativoChart(tipo, curKeys, prevKeys, curLabel, prevLa
 function drawParcelasChart(mk) {
   destroyChart("parc");
   const keys = next6MonthKeys(mk);
-  const valsFixo = keys.map((k) => sum(state.lancamentos.filter((l) => monthKey(l.data) === k && l.forma_entrada === "parcelado" && l.tipo === "despesa" && isFixo(l))));
-  const valsVar = keys.map((k) => sum(state.lancamentos.filter((l) => monthKey(l.data) === k && l.forma_entrada === "parcelado" && l.tipo === "despesa" && !isFixo(l))));
+  // Todas as despesas já lançadas com data dentro da janela (mês atual +
+  // próximos 5) contam aqui — tanto as criadas via parcelamento quanto uma
+  // despesa avulsa lançada direto num mês futuro (ou no mês atual). Assim o
+  // gráfico reflete qualquer lançamento novo/editado/excluído nesses meses,
+  // não só parcelas — sem essa restrição de forma_entrada, ele já atualiza
+  // sozinho pelo pipeline de re-render que roda a cada alteração.
+  const valsFixo = keys.map((k) => sum(state.lancamentos.filter((l) => monthKey(l.data) === k && l.tipo === "despesa" && isFixo(l))));
+  const valsVar = keys.map((k) => sum(state.lancamentos.filter((l) => monthKey(l.data) === k && l.tipo === "despesa" && !isFixo(l))));
   // mês anterior ao início da janela, só para calcular a variação % da
   // primeira barra visível (não é exibido no gráfico).
   const mesAnteriorKey = shiftMonthKey(keys[0], -1);
-  const fixoMesAnterior0 = sum(state.lancamentos.filter((l) => monthKey(l.data) === mesAnteriorKey && l.forma_entrada === "parcelado" && l.tipo === "despesa" && isFixo(l)));
-  const varMesAnterior0 = sum(state.lancamentos.filter((l) => monthKey(l.data) === mesAnteriorKey && l.forma_entrada === "parcelado" && l.tipo === "despesa" && !isFixo(l)));
+  const fixoMesAnterior0 = sum(state.lancamentos.filter((l) => monthKey(l.data) === mesAnteriorKey && l.tipo === "despesa" && isFixo(l)));
+  const varMesAnterior0 = sum(state.lancamentos.filter((l) => monthKey(l.data) === mesAnteriorKey && l.tipo === "despesa" && !isFixo(l)));
   const fixoAnterior = (i) => (i === 0 ? fixoMesAnterior0 : valsFixo[i - 1]);
   const varAnterior = (i) => (i === 0 ? varMesAnterior0 : valsVar[i - 1]);
   const ctx = document.getElementById("chart-parc");
@@ -1592,8 +1598,8 @@ function drawParcelasChart(mk) {
     const points = state.charts.parc.getElementsAtEventForMode(evt, "nearest", { intersect: true }, true);
     if (!points.length) return;
     const mkSel = keys[points[0].index];
-    const filterFn = (l) => l.forma_entrada === "parcelado" && l.tipo === "despesa" && monthKey(l.data) === mkSel;
-    showLancamentosGenerico(filterFn, `Parcelas — ${monthLabel(mkSel)}`);
+    const filterFn = (l) => l.tipo === "despesa" && monthKey(l.data) === mkSel;
+    showLancamentosGenerico(filterFn, `Despesas — ${monthLabel(mkSel)}`);
   });
 }
 
