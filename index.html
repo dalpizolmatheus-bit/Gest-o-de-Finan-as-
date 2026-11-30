@@ -206,6 +206,11 @@
   .btn-outline { background: none; border: 1px solid var(--gridline); color: var(--text-primary); }
   .btn-ghost { background: var(--surface-0); color: var(--text-secondary); }
   .btn[disabled] { opacity: 0.5; pointer-events: none; }
+  .btn-sm { width: auto; flex: none; padding: 7px 14px; font-size: 0.82rem; }
+
+  .banner.critical { background: color-mix(in srgb, var(--critical) 12%, var(--surface-1)); border: 1px solid var(--critical); }
+  .fatura-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+  .fatura-row .btn-sm { flex: none; }
 
   .bottomnav {
     position: fixed; left: 0; right: 0; bottom: 0; z-index: 25;
@@ -396,6 +401,11 @@ const state = {
   mediaRecorder: null,
   audioChunks: [],
   recognizer: null,
+  // conferência da fatura do cartão: só em memória, nunca vai pro saveCache()
+  // nem pra planilha — "a ideia não é ficar guardado o arquivo, é só uma
+  // verificação" (pedido do usuário). Some sozinho ao recarregar a página.
+  fatura: null,
+  faturaRelatorio: null,
 };
 
 /* ---------- config / storage ---------- */
@@ -622,6 +632,248 @@ async function apiBulkCreate(sheet, items) { return apiPost({ action: "bulkcreat
 async function apiUpdate(sheet, id, data) { return apiPost({ action: "update", sheet, id, data }); }
 async function apiDelete(sheet, id) { return apiPost({ action: "delete", sheet, id }); }
 
+/* ---------- Conferência da fatura do cartão (PDF, hoje só layout Nubank) ----------
+   Lê o PDF inteiramente no navegador (pdf.js, carregado sob demanda), extrai
+   as transações e compara com os lançamentos já no app, por VALOR (a
+   descrição da fatura não bate com a do app, então valor é o critério
+   confiável) — com a data como desempate quando duas transações têm o mesmo
+   valor. Nada disso é salvo na planilha nem no cache local: é só enquanto o
+   app está aberto, pra conferência. */
+const FATURA_MESES = { JAN:1, FEV:2, MAR:3, ABR:4, MAI:5, JUN:6, JUL:7, AGO:8, SET:9, OUT:10, NOV:11, DEZ:12 };
+const RE_FATURA_DATA = /^(\d{2}) (JAN|FEV|MAR|ABR|MAI|JUN|JUL|AGO|SET|OUT|NOV|DEZ)$/;
+const RE_FATURA_CARTAO = /^[•*]{2,4}\s?\d{3,4}$/;
+const RE_FATURA_VALOR = /^[−-]?R\$\s?([\d.]+,\d{2})$/;
+
+let _pdfjsLibPromise = null;
+function loadPdfjs() {
+  if (!_pdfjsLibPromise) {
+    const BASE = "https://cdn.jsdelivr.net/npm/pdfjs-dist@4/build/";
+    // o worker é carregado como texto e virado blob: URL (em vez de apontar
+    // workerSrc direto pro CDN) pra nunca esbarrar em restrição de worker
+    // cross-origin, mesmo se o app for aberto como PWA instalado/file local.
+    _pdfjsLibPromise = Promise.all([
+      import(BASE + "pdf.min.mjs"),
+      fetch(BASE + "pdf.worker.min.mjs").then((r) => r.text()),
+    ]).then(([lib, workerSrcText]) => {
+      lib.GlobalWorkerOptions.workerSrc = URL.createObjectURL(new Blob([workerSrcText], { type: "text/javascript" }));
+      return lib;
+    });
+  }
+  return _pdfjsLibPromise;
+}
+
+async function extrairTextoPdf(file) {
+  const pdfjsLib = await loadPdfjs();
+  const buf = await file.arrayBuffer();
+  const doc = await pdfjsLib.getDocument({ data: new Uint8Array(buf) }).promise;
+  const strs = [];
+  for (let p = 1; p <= doc.numPages; p++) {
+    const page = await doc.getPage(p);
+    const content = await page.getTextContent();
+    content.items.forEach((item) => { if (item.str && item.str.trim() !== "") strs.push(item.str); });
+  }
+  return strs;
+}
+
+function parseValorFaturaBRL(str) {
+  const m = (str || "").match(RE_FATURA_VALOR);
+  if (!m) return null;
+  const negativo = str.trim().startsWith("-") || str.trim().startsWith("−");
+  const num = Number(m[1].replace(/\./g, "").replace(",", "."));
+  return negativo ? -num : num;
+}
+
+/* strs: lista (em ordem de leitura) de todos os textos extraídos do PDF.
+   Reconhece cada linha de transação pela sequência DATA [CARTÃO] DESCRIÇÃO
+   VALOR, e os cabeçalhos "Fulano"/"Compras de Fulano" (nome + valor, sem
+   data) pra marcar o titular de cada transação seguinte. */
+function parseFaturaNubank(strs) {
+  let dueYear = null, startAbbr = null, endAbbr = null;
+  for (const s of strs) {
+    const mDue = s.match(/vencimento:\s*\d{2} [A-Z]{3} (\d{4})/i);
+    if (mDue) dueYear = Number(mDue[1]);
+    const mPeriodo = s.match(/vigente:\s*\d{2} ([A-Z]{3}) a \d{2} ([A-Z]{3})/i);
+    if (mPeriodo) { startAbbr = mPeriodo[1].toUpperCase(); endAbbr = mPeriodo[2].toUpperCase(); }
+  }
+  if (!dueYear) dueYear = new Date().getFullYear();
+  const endYear = dueYear;
+  const startYear = (startAbbr && endAbbr && FATURA_MESES[startAbbr] > FATURA_MESES[endAbbr]) ? endYear - 1 : endYear;
+  const anoDoMes = (abbr) => (abbr === endAbbr ? endYear : abbr === startAbbr ? startYear : endYear);
+
+  const transacoes = [];
+  const pagamentos = [];
+  let titularAtual = null;
+  let dentroDeSecaoPagamentos = false;
+
+  for (let i = 0; i < strs.length; i++) {
+    const s = strs[i];
+    if (s === "Pagamentos") { dentroDeSecaoPagamentos = true; continue; }
+    if (s === "TRANSAÇÕES") { dentroDeSecaoPagamentos = false; continue; }
+
+    const mData = s.match(RE_FATURA_DATA);
+    if (!mData) {
+      // cabeçalho de titular: nome seguido direto do valor subtotal (sem data).
+      if (RE_FATURA_VALOR.test(strs[i + 1] || "")) { titularAtual = s.replace(/^Compras de /, ""); i++; }
+      continue;
+    }
+
+    const dia = mData[1], mesAbbr = mData[2];
+    const ano = anoDoMes(mesAbbr);
+    const dataISO = `${ano}-${String(FATURA_MESES[mesAbbr]).padStart(2, "0")}-${dia}`;
+
+    let j = i + 1;
+    let cartaoFinal = null;
+    if (RE_FATURA_CARTAO.test(strs[j] || "")) { cartaoFinal = strs[j].replace(/\D/g, ""); j++; }
+    const descricao = strs[j]; j++;
+    const valor = parseValorFaturaBRL(strs[j]);
+    if (valor === null || descricao === undefined) continue; // linha não reconhecida — pula com segurança
+
+    const item = { data: dataISO, descricao, valor: Math.abs(valor), cartaoFinal, titular: titularAtual };
+    (dentroDeSecaoPagamentos ? pagamentos : transacoes).push(item);
+    i = j;
+  }
+  return { transacoes, pagamentos };
+}
+
+function normalizarTextoFatura(s) {
+  return (s || "").normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase().replace(/[^a-z0-9 ]/g, " ").replace(/\s+/g, " ").trim();
+}
+function descricoesParecidasFatura(a, b) {
+  const ta = normalizarTextoFatura(a).split(" ").filter((t) => t.length >= 4);
+  if (!ta.length) return false;
+  const tb = new Set(normalizarTextoFatura(b).split(" ").filter((t) => t.length >= 4));
+  return ta.some((t) => tb.has(t));
+}
+function diasEntreDatas(d1, d2) { return Math.abs((new Date(d1 + "T00:00:00") - new Date(d2 + "T00:00:00")) / 86400000); }
+
+/* Compara state.fatura com state.lancamentos. Casa por VALOR (desempate pela
+   data mais próxima quando há mais de um lançamento com o mesmo valor); o que
+   sobra de cada lado tenta parear por data+descrição parecidas (prováveis
+   "mesma compra, valor diferente"); o que ainda sobra vira "faltando" (só na
+   fatura) ou "sobrando" (só no app). */
+function compararFaturaComLancamentos() {
+  const fatura = state.fatura;
+  if (!fatura || !fatura.transacoes.length) return null;
+  const datas = fatura.transacoes.map((t) => t.data);
+  const minData = datas.reduce((a, b) => (a < b ? a : b));
+  const maxData = datas.reduce((a, b) => (a > b ? a : b));
+  const candidatos = state.lancamentos
+    .filter((l) => l.tipo === "despesa" && l.data >= minData && l.data <= maxData)
+    .map((l) => ({ lanc: l, usado: false }));
+
+  const batendo = [];
+  const semMatch = [];
+  fatura.transacoes.slice().sort((a, b) => b.valor - a.valor).forEach((item) => {
+    const opcoes = candidatos.filter((c) => !c.usado && Math.abs(Number(c.lanc.valor) - item.valor) < 0.005);
+    if (!opcoes.length) { semMatch.push(item); return; }
+    const melhor = opcoes.reduce((best, cur) => (diasEntreDatas(cur.lanc.data, item.data) < diasEntreDatas(best.lanc.data, item.data) ? cur : best), opcoes[0]);
+    melhor.usado = true;
+    batendo.push({ fatura: item, lanc: melhor.lanc });
+  });
+
+  const sobrando = candidatos.filter((c) => !c.usado).map((c) => c.lanc);
+  const divergentes = [];
+  const faltando = [];
+  semMatch.forEach((item) => {
+    const idx = sobrando.findIndex((l) => diasEntreDatas(l.data, item.data) <= 3 && descricoesParecidasFatura(l.descricao, item.descricao));
+    if (idx !== -1) { divergentes.push({ fatura: item, lanc: sobrando[idx] }); sobrando.splice(idx, 1); }
+    else faltando.push(item);
+  });
+
+  return { batendo, divergentes, faltando, sobrando };
+}
+
+function faturaRelatorioHTML(rel) {
+  if (!rel) return `<p class="muted" style="margin-top:8px;">Toque em "Verificar" pra comparar com os lançamentos do app.</p>`;
+  const tudoOk = !rel.divergentes.length && !rel.faltando.length && !rel.sobrando.length;
+  return `
+    <p class="secondary" style="font-size:0.85rem; margin:10px 0;">✅ ${rel.batendo.length} bateram certinho · ⚠️ ${rel.divergentes.length} com valor divergente · ❌ ${rel.faltando.length} faltando lançar · ❓ ${rel.sobrando.length} no app sem corresponder à fatura</p>
+
+    ${rel.divergentes.length ? `
+      <h3 style="font-size:0.88rem; margin:14px 0 8px;">⚠️ Possível valor divergente</h3>
+      ${rel.divergentes.map((d, i) => `
+        <div class="banner warn fatura-row">
+          <div>
+            <div style="font-weight:600;">Fatura: ${formatBRL(d.fatura.valor)} <span class="muted">— ${escapeHTML(d.fatura.descricao)} · ${shortDate(d.fatura.data)}</span></div>
+            <div class="muted">No app: ${formatBRL(d.lanc.valor)} — ${escapeHTML(d.lanc.descricao || d.lanc.microcategoria || "—")} · ${shortDate(d.lanc.data)}</div>
+          </div>
+          <button class="btn btn-outline btn-sm" data-act="fatura-editar" data-section="divergentes" data-idx="${i}">Editar</button>
+        </div>`).join("")}
+    ` : ""}
+
+    ${rel.faltando.length ? `
+      <h3 style="font-size:0.88rem; margin:14px 0 8px;">❌ Faltando lançar</h3>
+      ${rel.faltando.map((item, i) => `
+        <div class="banner critical fatura-row">
+          <div>
+            <div style="font-weight:600;">${formatBRL(item.valor)}</div>
+            <div class="muted">${escapeHTML(item.descricao)} · ${shortDate(item.data)}${item.titular ? " · " + escapeHTML(item.titular) : ""}</div>
+          </div>
+          <button class="btn btn-primary btn-sm" data-act="fatura-lancar" data-idx="${i}">Lançar</button>
+        </div>`).join("")}
+    ` : ""}
+
+    ${rel.sobrando.length ? `
+      <h3 style="font-size:0.88rem; margin:14px 0 8px;">❓ No app, não achei na fatura</h3>
+      ${rel.sobrando.map((lanc, i) => `
+        <div class="banner info fatura-row">
+          <div>
+            <div style="font-weight:600;">${formatBRL(lanc.valor)}</div>
+            <div class="muted">${escapeHTML(lanc.descricao || lanc.microcategoria || "—")} · ${shortDate(lanc.data)}</div>
+          </div>
+          <button class="btn btn-outline btn-sm" data-act="fatura-editar" data-section="sobrando" data-idx="${i}">Editar</button>
+        </div>`).join("")}
+    ` : ""}
+
+    ${tudoOk ? `<div class="empty-state"><div class="big">🎉</div>Tudo bateu certinho com a fatura!</div>` : ""}
+  `;
+}
+
+function wireFaturaCard(root) {
+  const input = document.getElementById("fatura-input");
+  if (input) {
+    input.addEventListener("change", async (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      const statusEl = document.getElementById("fatura-status");
+      statusEl.textContent = "Lendo o PDF...";
+      try {
+        const strs = await extrairTextoPdf(file);
+        const parsed = parseFaturaNubank(strs);
+        if (!parsed.transacoes.length) throw new Error("não encontrei nenhum lançamento nesse PDF.");
+        state.fatura = { fileName: file.name, transacoes: parsed.transacoes, pagamentos: parsed.pagamentos };
+        state.faturaRelatorio = null;
+        toast(`Fatura importada: ${parsed.transacoes.length} lançamentos.`);
+        renderPainelMes(root);
+      } catch (err) {
+        statusEl.textContent = "Erro ao ler o PDF: " + err.message;
+      }
+    });
+  }
+  document.getElementById("btn-fatura-verificar")?.addEventListener("click", () => {
+    state.faturaRelatorio = compararFaturaComLancamentos();
+    renderPainelMes(root);
+  });
+  document.getElementById("btn-fatura-excluir")?.addEventListener("click", () => {
+    state.fatura = null;
+    state.faturaRelatorio = null;
+    renderPainelMes(root);
+  });
+  root.querySelectorAll('[data-act="fatura-lancar"]').forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const item = state.faturaRelatorio.faltando[Number(btn.dataset.idx)];
+      if (!item) return;
+      openSheet("manual", { tipo: "despesa", valor: item.valor, data: item.data, descricao: item.descricao, meio_pagamento: "Cartão de Crédito", tipo_custo: "Variável" });
+    });
+  });
+  root.querySelectorAll('[data-act="fatura-editar"]').forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const secao = btn.dataset.section === "divergentes" ? state.faturaRelatorio.divergentes[Number(btn.dataset.idx)].lanc : state.faturaRelatorio.sobrando[Number(btn.dataset.idx)];
+      if (secao) openSheet("manual", secao);
+    });
+  });
+}
+
 async function refreshData(showToast) {
   if (!apiUrl()) return;
   state.loading = true;
@@ -731,6 +983,12 @@ function renderPainel(root, actions) {
 }
 
 function renderPainelMes(root) {
+  // se já rodou "Verificar" uma vez, recalcula a cada render — assim o
+  // relatório some atualizado sozinho quando o usuário edita/lança algo a
+  // partir dele (ou de qualquer outro lugar do app), sem precisar apertar
+  // "Verificar" de novo.
+  if (state.fatura && state.faturaRelatorio) state.faturaRelatorio = compararFaturaComLancamentos();
+
   const mk = state.dashboardMonth;
   const doMes = state.lancamentos.filter((l) => monthKey(l.data) === mk);
   const receitas = sum(doMes.filter((l) => l.tipo === "receita"));
@@ -848,8 +1106,25 @@ function renderPainelMes(root) {
         ? `<div class="chart-wrap"><canvas id="chart-meiopag"></canvas></div>`
         : `<div class="empty-state"><div class="big">💳</div>Sem despesas neste mês ainda.</div>`}
     </div>
+
+    <div class="card">
+      <h2>Conferência da fatura do cartão</h2>
+      ${!state.fatura ? `
+        <p class="secondary" style="font-size:0.88rem;">Envie o PDF da fatura do cartão de crédito pra comparar com o que já está lançado no app. O arquivo não fica guardado em lugar nenhum — serve só pra essa conferência, aqui na hora.</p>
+        <input type="file" accept="application/pdf" id="fatura-input" style="margin:10px 0;" />
+        <div id="fatura-status" class="muted"></div>
+      ` : `
+        <p class="secondary" style="font-size:0.88rem;"><strong>${escapeHTML(state.fatura.fileName)}</strong> — ${state.fatura.transacoes.length} lançamentos, ${formatBRL(state.fatura.transacoes.reduce((s,t)=>s+t.valor,0))} no total.</p>
+        <div style="display:flex; gap:8px; margin:10px 0;">
+          <button class="btn btn-primary btn-sm" id="btn-fatura-verificar" style="flex:1;">Verificar</button>
+          <button class="btn btn-outline btn-sm" id="btn-fatura-excluir" style="flex:1;">Excluir importado</button>
+        </div>
+        <div id="fatura-relatorio">${faturaRelatorioHTML(state.faturaRelatorio)}</div>
+      `}
+    </div>
   `;
   wireListActions(root);
+  wireFaturaCard(root);
   document.getElementById("card-divida-futura")?.addEventListener("click", () => showParcelasAbertas());
   document.getElementById("hist-desp-macro")?.addEventListener("change", (e) => {
     state.histDespesasMacro = e.target.value;
