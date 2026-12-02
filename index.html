@@ -746,32 +746,60 @@ function descricoesParecidasFatura(a, b) {
 }
 function diasEntreDatas(d1, d2) { return Math.abs((new Date(d1 + "T00:00:00") - new Date(d2 + "T00:00:00")) / 86400000); }
 
-/* Compara state.fatura com state.lancamentos. Casa por VALOR (desempate pela
-   data mais próxima quando há mais de um lançamento com o mesmo valor); o que
-   sobra de cada lado tenta parear por data+descrição parecidas (prováveis
-   "mesma compra, valor diferente"); o que ainda sobra vira "faltando" (só na
-   fatura) ou "sobrando" (só no app). */
+/* Compara state.fatura com state.lancamentos. Casa por VALOR, agrupando antes
+   por valor (em centavos): quando duas compras da fatura têm o mesmo valor,
+   casar uma de cada vez "pela ordem" pode roubar por engano o lançamento
+   certo de uma delas e sobrar a outra como "faltando" mesmo já lançada — por
+   isso, dentro de cada grupo de mesmo valor, casa sempre primeiro o par
+   (fatura, lançamento) com a MENOR diferença de datas, repetindo até esgotar
+   um dos dois lados daquele valor. O que sobra de cada lado tenta parear por
+   data+descrição parecidas (prováveis "mesma compra, valor diferente"); o que
+   ainda sobra vira "faltando" (só na fatura) ou "sobrando" (só no app). */
 function compararFaturaComLancamentos() {
   const fatura = state.fatura;
   if (!fatura || !fatura.transacoes.length) return null;
   const datas = fatura.transacoes.map((t) => t.data);
   const minData = datas.reduce((a, b) => (a < b ? a : b));
   const maxData = datas.reduce((a, b) => (a > b ? a : b));
-  const candidatos = state.lancamentos
-    .filter((l) => l.tipo === "despesa" && l.data >= minData && l.data <= maxData)
-    .map((l) => ({ lanc: l, usado: false }));
+  const candidatos = state.lancamentos.filter((l) => l.tipo === "despesa" && l.data >= minData && l.data <= maxData);
+
+  const chaveValor = (v) => Math.round(Number(v) * 100);
+  const porValorCand = new Map();
+  candidatos.forEach((l) => {
+    const k = chaveValor(l.valor);
+    if (!porValorCand.has(k)) porValorCand.set(k, []);
+    porValorCand.get(k).push(l);
+  });
+  const porValorFatura = new Map();
+  fatura.transacoes.forEach((t) => {
+    const k = chaveValor(t.valor);
+    if (!porValorFatura.has(k)) porValorFatura.set(k, []);
+    porValorFatura.get(k).push(t);
+  });
 
   const batendo = [];
   const semMatch = [];
-  fatura.transacoes.slice().sort((a, b) => b.valor - a.valor).forEach((item) => {
-    const opcoes = candidatos.filter((c) => !c.usado && Math.abs(Number(c.lanc.valor) - item.valor) < 0.005);
-    if (!opcoes.length) { semMatch.push(item); return; }
-    const melhor = opcoes.reduce((best, cur) => (diasEntreDatas(cur.lanc.data, item.data) < diasEntreDatas(best.lanc.data, item.data) ? cur : best), opcoes[0]);
-    melhor.usado = true;
-    batendo.push({ fatura: item, lanc: melhor.lanc });
+  const idsUsados = new Set();
+  porValorFatura.forEach((itensFatura, k) => {
+    const pool = (porValorCand.get(k) || []).slice();
+    const restantes = itensFatura.slice();
+    while (restantes.length && pool.length) {
+      let iMelhor = 0, jMelhor = 0, distMelhor = Infinity;
+      restantes.forEach((item, i) => {
+        pool.forEach((lanc, j) => {
+          const d = diasEntreDatas(lanc.data, item.data);
+          if (d < distMelhor) { distMelhor = d; iMelhor = i; jMelhor = j; }
+        });
+      });
+      const item = restantes.splice(iMelhor, 1)[0];
+      const lanc = pool.splice(jMelhor, 1)[0];
+      idsUsados.add(lanc.id);
+      batendo.push({ fatura: item, lanc });
+    }
+    semMatch.push(...restantes);
   });
 
-  const sobrando = candidatos.filter((c) => !c.usado).map((c) => c.lanc);
+  const sobrando = candidatos.filter((l) => !idsUsados.has(l.id));
   const divergentes = [];
   const faltando = [];
   semMatch.forEach((item) => {
