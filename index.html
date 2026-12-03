@@ -205,12 +205,25 @@
   .btn-primary { background: var(--good); color: #fff; }
   .btn-outline { background: none; border: 1px solid var(--gridline); color: var(--text-primary); }
   .btn-ghost { background: var(--surface-0); color: var(--text-secondary); }
+  .btn-danger { background: none; border: 1px solid var(--critical); color: var(--critical); }
   .btn[disabled] { opacity: 0.5; pointer-events: none; }
   .btn-sm { width: auto; flex: none; padding: 7px 14px; font-size: 0.82rem; }
 
   .banner.critical { background: color-mix(in srgb, var(--critical) 12%, var(--surface-1)); border: 1px solid var(--critical); }
   .fatura-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
   .fatura-row .btn-sm { flex: none; }
+  .fatura-actions { display: flex; gap: 6px; flex: none; }
+  .fatura-resumo { margin: 12px 0 4px; }
+  .fatura-resumo .stat-row { margin-bottom: 8px; }
+  .fatura-resumo .stat-tile { background: var(--surface-0); border-radius: var(--radius-md); padding: 10px 12px; min-width: 0; }
+  .fatura-resumo .stat-tile .value { font-size: 1.05rem; }
+  .fatura-dif { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; padding: 0 4px; margin-bottom: 8px; font-size: 0.88rem; }
+  .fatura-dif .valor { font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .fatura-dif .valor.ok { color: var(--good); }
+  .fatura-dif .valor.alerta { color: var(--critical); }
+  .fatura-comp { margin: 0 0 10px; padding: 0 4px; font-size: 0.82rem; color: var(--muted); }
+  .fatura-comp > div { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; padding: 1px 0; }
+  .fatura-comp .valor { white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--text-secondary); }
 
   .bottomnav {
     position: fixed; left: 0; right: 0; bottom: 0; z-index: 25;
@@ -738,30 +751,61 @@ function parseFaturaNubank(strs) {
 function normalizarTextoFatura(s) {
   return (s || "").normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase().replace(/[^a-z0-9 ]/g, " ").replace(/\s+/g, " ").trim();
 }
+// palavras comuns demais pra provar que duas descrições são da mesma compra
+// (ex.: toda parcela na fatura vem escrita "Parcela 6/10", e qualquer lançamento
+// parcelado do app também fala em "parcela")
+const PALAVRAS_GENERICAS_FATURA = new Set(["parcela", "parcelas", "compra", "compras", "pagamento", "pagto", "credito", "debito", "cartao", "fatura"]);
+function tokensDescricaoFatura(s) {
+  return normalizarTextoFatura(s).split(" ").filter((t) => t.length >= 4 && !PALAVRAS_GENERICAS_FATURA.has(t));
+}
 function descricoesParecidasFatura(a, b) {
-  const ta = normalizarTextoFatura(a).split(" ").filter((t) => t.length >= 4);
+  const ta = tokensDescricaoFatura(a);
   if (!ta.length) return false;
-  const tb = new Set(normalizarTextoFatura(b).split(" ").filter((t) => t.length >= 4));
+  const tb = new Set(tokensDescricaoFatura(b));
   return ta.some((t) => tb.has(t));
 }
 function diasEntreDatas(d1, d2) { return Math.abs((new Date(d1 + "T00:00:00") - new Date(d2 + "T00:00:00")) / 86400000); }
 
-/* Compara state.fatura com state.lancamentos. Casa por VALOR, agrupando antes
-   por valor (em centavos): quando duas compras da fatura têm o mesmo valor,
-   casar uma de cada vez "pela ordem" pode roubar por engano o lançamento
-   certo de uma delas e sobrar a outra como "faltando" mesmo já lançada — por
-   isso, dentro de cada grupo de mesmo valor, casa sempre primeiro o par
-   (fatura, lançamento) com a MENOR diferença de datas, repetindo até esgotar
-   um dos dois lados daquele valor. O que sobra de cada lado tenta parear por
-   data+descrição parecidas (prováveis "mesma compra, valor diferente"); o que
-   ainda sobra vira "faltando" (só na fatura) ou "sobrando" (só no app). */
+/* Compara state.fatura com state.lancamentos nos DOIS sentidos: fatura →
+   lançamento (todo item da fatura precisa ter um lançamento correspondente)
+   e lançamento no cartão → fatura (todo lançamento pago no Cartão de Crédito,
+   dentro do período da fatura, precisa aparecer nela). Por isso o grupo
+   principal de candidatos ("candidatos") só pega despesas com
+   meio_pagamento === "Cartão de Crédito": um Pix ou dinheiro no mesmo período
+   não tem nada a ver com essa fatura — não pode roubar um pareamento por
+   coincidência de valor, nem aparecer como "sobrando" (o que só confundiria,
+   já que nunca iria aparecer na fatura mesmo).
+
+   Casa por VALOR, agrupando antes por valor (em centavos): quando duas
+   compras da fatura têm o mesmo valor, casar uma de cada vez "pela ordem"
+   pode roubar por engano o lançamento certo de uma delas e sobrar a outra
+   como "faltando" mesmo já lançada — por isso, dentro de cada grupo de mesmo
+   valor, casa sempre primeiro o par (fatura, lançamento) com a MENOR
+   diferença de datas, repetindo até esgotar um dos dois lados daquele valor.
+
+   O que sobra da fatura tenta parear, numa segunda passada, com o que sobrou
+   do cartão, por data (até 3 dias) + descrição parecida: provável "mesma
+   compra, valor digitado errado" (valor divergente). Essa segunda passada
+   também só olha lançamentos do Cartão de Crédito — olhar qualquer despesa
+   fazia um Pix ou desconto em folha com uma palavra em comum (ex.: "Stara",
+   "parcela") ser pareado com uma compra do cartão e entrar no total do
+   cartão, deixando o "lançado no app" maior que o gráfico de forma de
+   pagamento. Os pares são formados do mais próximo (data, depois valor) pro
+   mais distante, em vez de pegar o primeiro que aparecer. O que ainda sobra
+   da fatura vira "faltando" (só na fatura); o que sobra do lado do cartão,
+   sem nenhum pareamento, vira "sobrando" (lançado no cartão, mas não achei
+   na fatura — pode ser valor digitado errado, duplicado, ou de outra fatura).
+
+   Como só entra o que é Cartão de Crédito no período da fatura, "lançado no
+   app" é exatamente a soma desses lançamentos e vale sempre:
+   lançado no app − fatura = sobrando − faltando + diferença dos divergentes. */
 function compararFaturaComLancamentos() {
   const fatura = state.fatura;
   if (!fatura || !fatura.transacoes.length) return null;
   const datas = fatura.transacoes.map((t) => t.data);
   const minData = datas.reduce((a, b) => (a < b ? a : b));
   const maxData = datas.reduce((a, b) => (a > b ? a : b));
-  const candidatos = state.lancamentos.filter((l) => l.tipo === "despesa" && l.data >= minData && l.data <= maxData);
+  const candidatos = state.lancamentos.filter((l) => l.tipo === "despesa" && l.meio_pagamento === "Cartão de Crédito" && l.data >= minData && l.data <= maxData);
 
   const chaveValor = (v) => Math.round(Number(v) * 100);
   const porValorCand = new Map();
@@ -799,23 +843,98 @@ function compararFaturaComLancamentos() {
     semMatch.push(...restantes);
   });
 
-  const sobrando = candidatos.filter((l) => !idsUsados.has(l.id));
+  // segunda passada (valor divergente): só entre o que sobrou da fatura e o
+  // que sobrou dos lançamentos do cartão. Junta primeiro os pares mais
+  // próximos (menos dias de diferença; empate: menor diferença de valor).
+  const cartaoSobrou = candidatos.filter((l) => !idsUsados.has(l.id));
+  const pares = [];
+  semMatch.forEach((item, i) => {
+    cartaoSobrou.forEach((l, j) => {
+      const dias = diasEntreDatas(l.data, item.data);
+      if (dias <= 3 && descricoesParecidasFatura(l.descricao, item.descricao)) {
+        pares.push({ i, j, dias, difValor: Math.abs(chaveValor(l.valor) - chaveValor(item.valor)) });
+      }
+    });
+  });
+  pares.sort((a, b) => a.dias - b.dias || a.difValor - b.difValor);
+  const itemPareado = new Set();
+  const lancPareado = new Set();
   const divergentes = [];
-  const faltando = [];
-  semMatch.forEach((item) => {
-    const idx = sobrando.findIndex((l) => diasEntreDatas(l.data, item.data) <= 3 && descricoesParecidasFatura(l.descricao, item.descricao));
-    if (idx !== -1) { divergentes.push({ fatura: item, lanc: sobrando[idx] }); sobrando.splice(idx, 1); }
-    else faltando.push(item);
+  pares.forEach((p) => {
+    if (itemPareado.has(p.i) || lancPareado.has(p.j)) return;
+    itemPareado.add(p.i);
+    lancPareado.add(p.j);
+    divergentes.push({ fatura: semMatch[p.i], lanc: cartaoSobrou[p.j] });
   });
 
-  return { batendo, divergentes, faltando, sobrando };
+  // listas em ordem cronológica (a ordem interna vem dos grupos de valor)
+  const porData = (a, b) => (a.data < b.data ? -1 : a.data > b.data ? 1 : 0);
+  divergentes.sort((a, b) => porData(a.fatura, b.fatura));
+  const faltando = semMatch.filter((_, i) => !itemPareado.has(i)).sort(porData);
+  const sobrando = cartaoSobrou.filter((_, j) => !lancPareado.has(j)).sort(porData);
+
+  // Totais pro resumo do relatório, em centavos (sem erro de ponto flutuante).
+  // "Lançado no app" = a soma dos lançamentos do Cartão de Crédito dentro do
+  // período da fatura — o mesmo critério da barra "Cartão de Crédito" do
+  // gráfico de forma de pagamento (quando o período da fatura é o mês todo).
+  const somaCentavos = (lista) => lista.reduce((s, x) => s + chaveValor(x.valor || 0), 0);
+  const totais = {
+    fatura: somaCentavos(fatura.transacoes) / 100, qtdFatura: fatura.transacoes.length,
+    app: somaCentavos(candidatos) / 100, qtdApp: candidatos.length,
+    faltando: somaCentavos(faltando) / 100,
+    sobrando: somaCentavos(sobrando) / 100,
+    divergencia: divergentes.reduce((s, d) => s + chaveValor(d.lanc.valor) - chaveValor(d.fatura.valor), 0) / 100,
+    de: minData, ate: maxData,
+  };
+  return { batendo, divergentes, faltando, sobrando, totais };
 }
 
 function faturaRelatorioHTML(rel) {
   if (!rel) return `<p class="muted" style="margin-top:8px;">Toque em "Verificar" pra comparar com os lançamentos do app.</p>`;
   const tudoOk = !rel.divergentes.length && !rel.faltando.length && !rel.sobrando.length;
+
+  // resumo: totais em reais (fatura x lançado no cartão no app), a diferença
+  // e de onde ela vem (as mesmas listas que aparecem abaixo, com o valor de
+  // cada uma — a soma das três linhas dá a diferença), e quantos lançamentos
+  // estão certos, errados (valor divergente ou lançado no cartão e fora da
+  // fatura) e quantos da fatura ainda faltam lançar
+  const t = rel.totais;
+  const cent = (v) => Math.round(v * 100);
+  const difCent = cent(t.app) - cent(t.fatura);
+  const errados = rel.divergentes.length + rel.sobrando.length;
+  const plural = (n, um, varios) => `${n} ${n === 1 ? um : varios}`;
+  const moeda = (c) => (c > 0 ? "+ " : c < 0 ? "− " : "") + formatBRL(Math.abs(c) / 100);
+  const comp = [];
+  if (rel.faltando.length) comp.push([plural(rel.faltando.length, "item da fatura sem lançamento", "itens da fatura sem lançamento"), -cent(t.faltando)]);
+  if (rel.sobrando.length) comp.push([rel.sobrando.length === 1 ? "1 lançado no cartão que não está na fatura" : `${rel.sobrando.length} lançados no cartão que não estão na fatura`, cent(t.sobrando)]);
+  if (rel.divergentes.length) comp.push([`${rel.divergentes.length} com valor divergente (app − fatura)`, cent(t.divergencia)]);
   return `
-    <p class="secondary" style="font-size:0.85rem; margin:10px 0;">✅ ${rel.batendo.length} bateram certinho · ⚠️ ${rel.divergentes.length} com valor divergente · ❌ ${rel.faltando.length} faltando lançar · ❓ ${rel.sobrando.length} no app sem corresponder à fatura</p>
+    <div class="fatura-resumo">
+      <div class="stat-row">
+        <div class="stat-tile">
+          <div class="label">Fatura</div>
+          <div class="value">${formatBRL(t.fatura)}</div>
+          <div class="muted">${plural(t.qtdFatura, "lançamento", "lançamentos")}</div>
+        </div>
+        <div class="stat-tile">
+          <div class="label">Lançado no cartão</div>
+          <div class="value">${formatBRL(t.app)}</div>
+          <div class="muted">${plural(t.qtdApp, "lançamento", "lançamentos")}</div>
+        </div>
+      </div>
+      <div class="fatura-dif">
+        <span class="secondary">Diferença</span>
+        <span class="valor ${difCent === 0 ? "ok" : "alerta"}">${difCent === 0 ? "Fecha certinho ✅" : moeda(difCent)}</span>
+      </div>
+      ${difCent === 0 ? "" : `<div class="muted" style="padding:0 4px; margin:-4px 0 6px;">${difCent > 0 ? "lançado a mais no app do que na fatura" : "lançado a menos no app do que na fatura"}</div>`}
+      ${comp.length ? `<div class="fatura-comp">${comp.map(([txt, c]) => `<div><span>${txt}</span><span class="valor">${moeda(c)}</span></div>`).join("")}</div>` : ""}
+      <div class="stat-row">
+        <div class="stat-tile"><div class="label">✅ Certos</div><div class="value positive">${rel.batendo.length}</div></div>
+        <div class="stat-tile"><div class="label">⚠️ Errados</div><div class="value ${errados ? "negative" : "positive"}">${errados}</div></div>
+        <div class="stat-tile"><div class="label">❌ Faltando</div><div class="value ${rel.faltando.length ? "negative" : "positive"}">${rel.faltando.length}</div></div>
+      </div>
+      <p class="muted" style="margin:0 0 4px;">Compara só as despesas lançadas no Cartão de Crédito de ${shortDate(t.de)} a ${shortDate(t.ate)} (o período da fatura). Errados = valor divergente + lançado no cartão que não está na fatura.</p>
+    </div>
 
     ${rel.divergentes.length ? `
       <h3 style="font-size:0.88rem; margin:14px 0 8px;">⚠️ Possível valor divergente</h3>
@@ -842,14 +961,17 @@ function faturaRelatorioHTML(rel) {
     ` : ""}
 
     ${rel.sobrando.length ? `
-      <h3 style="font-size:0.88rem; margin:14px 0 8px;">❓ No app, não achei na fatura</h3>
+      <h3 style="font-size:0.88rem; margin:14px 0 8px;">❓ Lançado no cartão, não achei na fatura</h3>
       ${rel.sobrando.map((lanc, i) => `
         <div class="banner info fatura-row">
           <div>
             <div style="font-weight:600;">${formatBRL(lanc.valor)}</div>
             <div class="muted">${escapeHTML(lanc.descricao || lanc.microcategoria || "—")} · ${shortDate(lanc.data)}</div>
           </div>
-          <button class="btn btn-outline btn-sm" data-act="fatura-editar" data-section="sobrando" data-idx="${i}">Editar</button>
+          <div class="fatura-actions">
+            <button class="btn btn-outline btn-sm" data-act="fatura-editar" data-section="sobrando" data-idx="${i}">Editar</button>
+            <button class="btn btn-danger btn-sm" data-act="fatura-excluir-lanc" data-id="${escapeHTML(String(lanc.id))}">Excluir</button>
+          </div>
         </div>`).join("")}
     ` : ""}
 
@@ -898,6 +1020,43 @@ function wireFaturaCard(root) {
     btn.addEventListener("click", () => {
       const secao = btn.dataset.section === "divergentes" ? state.faturaRelatorio.divergentes[Number(btn.dataset.idx)].lanc : state.faturaRelatorio.sobrando[Number(btn.dataset.idx)];
       if (secao) openSheet("manual", secao);
+    });
+  });
+  // Excluir um lançamento que está no app (no cartão) mas não aparece na
+  // fatura. Mesmo fluxo do botão de lixeira da lista de lançamentos: confirma,
+  // apaga na planilha, tira do state, oferece apagar as parcelas futuras se for
+  // compra parcelada, salva o cache e re-renderiza (o relatório se recalcula
+  // sozinho no render, então o item some da lista).
+  root.querySelectorAll('[data-act="fatura-excluir-lanc"]').forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.dataset.id;
+      const lanc = state.lancamentos.find((l) => String(l.id) === id);
+      if (!lanc) return;
+      const resumo = `${formatBRL(lanc.valor)} — ${lanc.descricao || lanc.microcategoria || "sem descrição"} (${shortDate(lanc.data)})`;
+      if (!confirm(`Excluir este lançamento do app?\n\n${resumo}`)) return;
+      btn.disabled = true;
+      try {
+        await apiDelete("Lancamentos", lanc.id);
+        state.lancamentos = state.lancamentos.filter((l) => String(l.id) !== id);
+
+        let extraCount = 0;
+        if (lanc.forma_entrada === "parcelado" && lanc.parcelamento_id) {
+          const futuras = state.lancamentos.filter((l) => l.parcelamento_id === lanc.parcelamento_id && l.data > lanc.data);
+          if (futuras.length && confirm(`Essa era uma parcela de compra parcelada. Excluir também as ${futuras.length} parcela${futuras.length === 1 ? "" : "s"} futura${futuras.length === 1 ? "" : "s"} dessa mesma compra?`)) {
+            for (const l of futuras) await apiDelete("Lancamentos", l.id);
+            const futIds = new Set(futuras.map((l) => l.id));
+            state.lancamentos = state.lancamentos.filter((l) => !futIds.has(l.id));
+            extraCount = futuras.length;
+          }
+        }
+
+        saveCache();
+        toast(extraCount ? `${1 + extraCount} parcelas excluídas.` : "Lançamento excluído.");
+        renderCurrentTab();
+      } catch (err) {
+        btn.disabled = false;
+        toast("Erro ao excluir: " + err.message);
+      }
     });
   });
 }
